@@ -22,7 +22,8 @@ class TaskStore:
         cleaned = title.strip()
         if not cleaned:
             raise ValueError("Task title cannot be empty")
-        task = Task(id=self._next_id, title=cleaned, tags=list(tags or []))
+        normalized_tags = list(dict.fromkeys(tag.strip() for tag in (tags or []) if tag.strip()))
+        task = Task(id=self._next_id, title=cleaned, tags=normalized_tags)
         self._tasks[task.id] = task
         self._next_id += 1
         return task
