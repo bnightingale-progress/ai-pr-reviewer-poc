@@ -2,9 +2,12 @@
 
 Personal sandbox repository for testing multi-lane AI Pull Request (PR) reviewers powered by GitHub Copilot CLI and your personal Copilot credits.
 
-## Specialist review lanes
+## Specialist review lanes + Captain
 
-Every non-draft PR runs 5 parallel specialist lanes, each posting **one sticky comment** (updated in place on each push) with a top-line `PASS`, `BLOCK`, or `skipped` verdict:
+Every non-draft PR runs `pytest` plus 5 parallel specialist lanes, each posting **one sticky comment** (updated in place on each push) with a top-line `PASS`, `BLOCK`, or `skipped` verdict. Once tests and all 5 lanes finish, the **Captain** job runs:
+
+1. **8 hard deterministic gates (pure Python):** open non-draft PR targeting `main`, no merge conflicts, no `hold`/`do-not-merge` label, no human change request, diff <= 400 lines and <= 10 files, touches no protected paths (`.github/workflows/`, `.github/scripts/`, `.github/reviewers/`), `pytest` passed, and all 5 `github-actions[bot]` lane comments match the exact current commit SHA with `PASS` or `SKIPPED`.
+2. **Captain AI decider (`gpt-6-luna`):** reads the diff + all 5 lane reports and estimates defect risk. Only if `DECISION: APPROVE` and `RISK_PERCENT <= 15`, it submits an official GitHub approval review and squash-merges the PR (pinned to the reviewed commit SHA). Otherwise it escalates to a human with the exact gate breakdown.
 
 | Lane | Model | Focus | Scope gate |
 |---|---|---|---|

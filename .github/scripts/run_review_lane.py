@@ -49,11 +49,13 @@ def format_sticky_comment(
     details: str | None = None,
 ) -> str:
     marker = marker_for_lane(lane)
+    meta = f"<!-- ai-review-meta: lane={lane} sha={head_sha} verdict={verdict} -->"
     short_sha = head_sha[:12]
 
     if verdict == "SKIPPED":
         return (
             f"{marker}\n"
+            f"{meta}\n"
             f"## {title} ({model}) - ⏭️ skipped\n\n"
             f"_Revision `{short_sha}`: {summary} Does not block merge._\n"
         )
@@ -61,6 +63,7 @@ def format_sticky_comment(
     badge = "🛑 BLOCK" if verdict == "BLOCK" else "✅ PASS"
     body = [
         marker,
+        meta,
         f"## {title} ({model}) - {badge}",
         "",
         f"_Reviewed `{short_sha}` - updated in place on each push. Advisory PoC lane._",
@@ -85,10 +88,10 @@ def format_sticky_comment(
 def matches_scope(changed_files: list[str], scope_prefixes: list[str]) -> bool:
     if not scope_prefixes:
         return True
-    normalized = tuple(prefix.lstrip("./") for prefix in scope_prefixes if prefix)
+    normalized = tuple(prefix.removeprefix("./") for prefix in scope_prefixes if prefix)
     if not normalized:
         return True
-    return any(path.lstrip("./").startswith(normalized) for path in changed_files)
+    return any(path.removeprefix("./").startswith(normalized) for path in changed_files)
 
 
 def _git_output(args: list[str]) -> str:
