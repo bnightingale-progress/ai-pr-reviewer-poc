@@ -1,0 +1,124 @@
+name: AI PR Review Lanes
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: Pull request number to review
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ai-pr-review-${{ inputs.pr_number || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !github.event.pull_request.draft &&
+        github.event.pull_request.head.repo.full_name == github.repository
+      )
+    name: ${{ matrix.title }} (${{ matrix.model }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: first-principles
+            title: First Principles Review
+            prompt_file: .github/reviewers/first-principles.md
+            model: gpt-6-luna
+            scope_prefix: ""
+          - lane: design
+            title: Design Review
+            prompt_file: .github/reviewers/design.md
+            model: claude-haiku-5.5
+            scope_prefix: ""
+          - lane: ux
+            title: UX Review
+            prompt_file: .github/reviewers/ux.md
+            model: gpt-6-luna
+            scope_prefix: frontend/
+          - lane: code-review-luna
+            title: Code Review
+            prompt_file: .github/reviewers/code-review.md
+            model: gpt-6-luna
+            scope_prefix: ""
+          - lane: code-review-haiku
+            title: Code Review
+            prompt_file: .github/reviewers/code-review.md
+            model: claude-haiku-5.5
+            scope_prefix: ""
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve PR ref for manual dispatch
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+        run: |
+          base_ref=$(gh pr view "$PR_NUMBER" --json baseRefName --jq '.baseRefName')
+          head_sha=$(gh pr view "$PR_NUMBER" --json headRefOid --jq '.headRefOid')
+          git fetch origin "$base_ref" "pull/${PR_NUMBER}/head:pr-${PR_NUMBER}"
+          git checkout "pr-${PR_NUMBER}"
+          echo "BASE_REF=$base_ref" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$head_sha" >> "$GITHUB_ENV"
+          echo "PR_NUMBER=$PR_NUMBER" >> "$GITHUB_ENV"
+
+      - name: Prepare base ref for pull_request event
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF_NAME: ${{ github.base_ref }}
+          HEAD_SHA_VAL: ${{ github.event.pull_request.head.sha }}
+          PR_NUM_VAL: ${{ github.event.pull_request.number }}
+        run: |
+          git fetch origin "$BASE_REF_NAME"
+          echo "BASE_REF=$BASE_REF_NAME" >> "$GITHUB_ENV"
+          echo "HEAD_SHA=$HEAD_SHA_VAL" >> "$GITHUB_ENV"
+          echo "PR_NUMBER=$PR_NUM_VAL" >> "$GITHUB_ENV"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install GitHub Copilot CLI
+        run: npm install -g @github/copilot
+
+      - name: Run ${{ matrix.title }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          COPILOT_GITHUB_TOKEN: ${{ secrets.COPILOT_GITHUB_TOKEN }}
+          LANE: ${{ matrix.lane }}
+          TITLE: ${{ matrix.title }}
+          PROMPT_FILE: ${{ matrix.prompt_file }}
+          MODEL: ${{ matrix.model }}
+          SCOPE_PREFIX: ${{ matrix.scope_prefix }}
+        run: |
+          scope_args=()
+          if [[ -n "$SCOPE_PREFIX" ]]; then
+            scope_args=(--scope-prefix "$SCOPE_PREFIX")
+          fi
+          python3 .github/scripts/run_review_lane.py \
+            --lane "$LANE" \
+            --title "$TITLE" \
+            --prompt-file "$PROMPT_FILE" \
+            --model "$MODEL" \
+            --pr-number "$PR_NUMBER" \
+            --base-ref "$BASE_REF" \
+            --head-sha "$HEAD_SHA" \
+            "${scope_args[@]}"
