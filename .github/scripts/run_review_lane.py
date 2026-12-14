@@ -154,10 +154,20 @@ def run_copilot_review(prompt: str, model: str) -> str:
         "--allow-tool=shell(git grep:*)",
         "--deny-tool=write",
     ]
-    result = subprocess.run(cmd, check=False, capture_output=True, text=True)
+    env = os.environ.copy()
+    token = env.get("COPILOT_GITHUB_TOKEN", "").strip()
+    if token:
+        env["COPILOT_GITHUB_TOKEN"] = token
+    # Ensure Copilot CLI uses COPILOT_GITHUB_TOKEN rather than falling back to Actions GITHUB_TOKEN.
+    env.pop("GITHUB_TOKEN", None)
+    env.pop("GH_TOKEN", None)
+    result = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         err = (result.stderr or result.stdout).strip()
-        raise RuntimeError(f"copilot CLI failed (exit {result.returncode}): {err[:1000]}")
+        prefix = token.split("_", 2)[0] + "_" if "_" in token else "(unrecognized)"
+        if token.startswith("github_pat_"):
+            prefix = "github_pat_"
+        raise RuntimeError(f"copilot CLI failed (exit {result.returncode}, token_prefix={prefix}): {err[:1000]}")
     output = result.stdout.strip()
     if not output:
         raise RuntimeError("copilot CLI returned an empty review")
