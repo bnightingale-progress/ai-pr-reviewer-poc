@@ -19,3 +19,9 @@ def test_empty_title_rejected():
     store = TaskStore()
     with pytest.raises(ValueError, match="empty"):
         store.create("   ")
+
+
+def test_tags_are_trimmed_deduplicated_and_blank_entries_dropped():
+    store = TaskStore()
+    task = store.create("Ship release", tags=[" semantics ", "", "   ", "semantics", "backend"])
+    assert task.tags == ["semantics", "backend"]
