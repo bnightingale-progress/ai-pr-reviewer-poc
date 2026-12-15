@@ -1,14 +1,11 @@
-import importlib.util
 import sys
 from pathlib import Path
 from typing import Any
 
-_SCRIPT_PATH = Path(__file__).resolve().parents[1] / ".github" / "scripts" / "run_captain.py"
-_SPEC = importlib.util.spec_from_file_location("run_captain", _SCRIPT_PATH)
-assert _SPEC and _SPEC.loader
-captain = importlib.util.module_from_spec(_SPEC)
-sys.modules["run_captain"] = captain
-_SPEC.loader.exec_module(captain)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / ".github" / "scripts"))
+import review_rules
+import run_captain as captain
 
 SHA = "a" * 40
 
@@ -21,8 +18,6 @@ def _make_pr(**overrides: Any) -> dict[str, Any]:
         "draft": False,
         "mergeable": True,
         "mergeable_state": "clean",
-        "additions": 20,
-        "deletions": 5,
         "labels": [],
         "head": {"sha": SHA, "repo": {"full_name": "bnightingale-progress/ai-pr-reviewer-poc"}},
         "base": {"ref": "main", "repo": {"full_name": "bnightingale-progress/ai-pr-reviewer-poc"}},
@@ -41,29 +36,41 @@ def _lane_comment(lane: str, verdict: str = "PASS", sha: str = SHA, author: str 
 def _all_passing_comments(sha: str = SHA) -> list[dict[str, Any]]:
     return [
         _lane_comment("first-principles", "PASS", sha),
-        _lane_comment("design", "PASS", sha),
+        _lane_comment("design", "SKIPPED", sha),
         _lane_comment("ux", "SKIPPED", sha),
         _lane_comment("code-review-luna", "PASS", sha),
         _lane_comment("code-review-haiku", "PASS", sha),
     ]
 
 
-def test_all_hard_gates_pass_for_clean_pr():
-    gates, _ = captain.evaluate_hard_gates(
-        pr=_make_pr(),
-        changed_files=["src/app/tasks.py", "tests/test_tasks.py"],
-        comments=_all_passing_comments(),
-        reviews=[],
-        head_sha=SHA,
-        tests_result="success",
-    )
-    assert all(g.passed for g in gates)
+def test_tier1_and_tier2_pass_hard_gates_while_tier3_escalates():
+    rules = review_rules.load_review_rules(ROOT / ".github" / "review-rules.yaml")
+    instructions_dir = ROOT / ".github" / "instructions"
+
+    for files, expected_passed in [
+        (["docs/guide.md"], True),
+        (["src/app/tasks.py"], True),
+        (["src/app/auth.py"], False),
+        ([".github/workflows/ai-pr-review.yaml"], False),
+    ]:
+        matched = review_rules.load_matching_instructions(instructions_dir, files)
+        tier = review_rules.classify_pr_tier(rules, files, matched)
+        gates, _ = captain.evaluate_hard_gates(
+            pr=_make_pr(),
+            tier_decision=tier,
+            comments=_all_passing_comments(),
+            reviews=[],
+            head_sha=SHA,
+            tests_result="success",
+        )
+        assert all(g.passed for g in gates) is expected_passed
 
 
-def test_protected_paths_and_spoofed_comments_and_stale_sha_fail_gates():
+def test_spoofed_comments_stale_sha_and_bot_approval_lookup():
+    tier2 = review_rules.TierDecision("tier2", "Tier 2", "approve", ("src/app/tasks.py -> tier2",), 15)
     gates, _ = captain.evaluate_hard_gates(
         pr=_make_pr(),
-        changed_files=[".github/workflows/ai-pr-review.yaml"],
+        tier_decision=tier2,
         comments=[
             _lane_comment("first-principles", "PASS", SHA, author="random-user"),
             _lane_comment("design", "PASS", "b" * 40),
@@ -71,12 +78,14 @@ def test_protected_paths_and_spoofed_comments_and_stale_sha_fail_gates():
             _lane_comment("code-review-luna", "BLOCK", SHA),
             _lane_comment("code-review-haiku", "PASS", SHA),
         ],
-        reviews=[{"user": {"login": "alice", "type": "User"}, "state": "CHANGES_REQUESTED"}],
+        reviews=[
+            {"id": 99, "user": {"login": "github-actions[bot]", "type": "Bot"}, "state": "APPROVED"},
+            {"id": 100, "user": {"login": "alice", "type": "User"}, "state": "CHANGES_REQUESTED"},
+        ],
         head_sha=SHA,
         tests_result="failure",
     )
     by_name = {g.name: g for g in gates}
-    assert by_name["No protected paths"].passed is False
     assert by_name["No human change request"].passed is False
     assert by_name["Unit tests (CI)"].passed is False
     assert by_name["All 5 review lanes"].passed is False
@@ -84,10 +93,9 @@ def test_protected_paths_and_spoofed_comments_and_stale_sha_fail_gates():
     assert "design: stale SHA" in by_name["All 5 review lanes"].detail
     assert "code-review-luna: BLOCK" in by_name["All 5 review lanes"].detail
 
-
-def test_parse_captain_output_extracts_decision_and_risk():
-    raw = "DECISION: APPROVE\n\nRISK_PERCENT: 8\n\nSUMMARY: Clean, bounded fix.\n\n### Rationale\nLooks great."
-    decision, risk, summary, _details = captain.parse_captain_output(raw)
-    assert decision == "APPROVE"
-    assert risk == 8
-    assert summary == "Clean, bounded fix."
+    assert captain.find_active_bot_approvals(
+        [
+            {"id": 99, "user": {"login": "github-actions[bot]", "type": "Bot"}, "state": "APPROVED"},
+            {"id": 101, "user": {"login": "alice", "type": "User"}, "state": "APPROVED"},
+        ]
+    ) == [99]

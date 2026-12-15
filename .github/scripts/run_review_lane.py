@@ -14,6 +14,9 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import review_rules
+
 DEFAULT_API_URL = "https://api.github.com"
 MAX_DIFF_CHARS = 40_000
 _VERDICT_RE = re.compile(r"^\s*VERDICT:\s*(PASS|BLOCK)\b", re.IGNORECASE | re.MULTILINE)
@@ -47,6 +50,7 @@ def format_sticky_comment(
     verdict: str,
     summary: str,
     details: str | None = None,
+    loaded_rules: list[str] | None = None,
 ) -> str:
     marker = marker_for_lane(lane)
     meta = f"<!-- ai-review-meta: lane={lane} sha={head_sha} verdict={verdict} -->"
@@ -61,12 +65,13 @@ def format_sticky_comment(
         )
 
     badge = "🛑 BLOCK" if verdict == "BLOCK" else "✅ PASS"
+    rules_note = f" | Rules loaded: {', '.join(f'`{r}`' for r in loaded_rules)}" if loaded_rules else ""
     body = [
         marker,
         meta,
         f"## {title} ({model}) - {badge}",
         "",
-        f"_Reviewed `{short_sha}` - updated in place on each push. Advisory PoC lane._",
+        f"_Reviewed `{short_sha}` - updated in place on each push.{rules_note}_",
         "",
         f"**{summary}**",
     ]
@@ -83,15 +88,6 @@ def format_sticky_comment(
             ]
         )
     return "\n".join(body) + "\n"
-
-
-def matches_scope(changed_files: list[str], scope_prefixes: list[str]) -> bool:
-    if not scope_prefixes:
-        return True
-    normalized = tuple(prefix.removeprefix("./") for prefix in scope_prefixes if prefix)
-    if not normalized:
-        return True
-    return any(path.removeprefix("./").startswith(normalized) for path in changed_files)
 
 
 def _git_output(args: list[str]) -> str:
@@ -120,10 +116,24 @@ def build_agent_prompt(
     base_ref: str,
     changed_files: list[str],
     diff_excerpt: str,
+    matched_rules: list[review_rules.InstructionRule] | None = None,
 ) -> str:
     files_list = "\n".join(f"- {path}" for path in changed_files) or "- (none)"
+    rules_block = ""
+    if matched_rules:
+        rendered_rules = "\n\n".join(
+            f"#### Rule file: `{rule.path}` (severity={rule.severity}, applyTo={', '.join(rule.apply_to)})\n{rule.body}"
+            for rule in matched_rules
+        )
+        rules_block = (
+            "\n\n### Applicable Declarative Repository Rules\n"
+            "Enforce every rule below that applies to the changed files. Cite the rule filename in any finding.\n\n"
+            f"{rendered_rules}\n"
+        )
+
     return (
-        f"{instructions.strip()}\n\n"
+        f"{instructions.strip()}"
+        f"{rules_block}\n\n"
         f"## Pull Request Context\n"
         f"- PR: #{pr_number}\n"
         f"- Title: {pr_title}\n"
@@ -161,15 +171,12 @@ def run_copilot_review(prompt: str, model: str) -> str:
     token = env.get("COPILOT_GITHUB_TOKEN", "").strip()
     if token:
         env["COPILOT_GITHUB_TOKEN"] = token
-    # Ensure Copilot CLI uses COPILOT_GITHUB_TOKEN rather than falling back to Actions GITHUB_TOKEN.
     env.pop("GITHUB_TOKEN", None)
     env.pop("GH_TOKEN", None)
     result = subprocess.run(cmd, check=False, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         err = (result.stderr or result.stdout).strip()
-        prefix = token.split("_", 2)[0] + "_" if "_" in token else "(unrecognized)"
-        if token.startswith("github_pat_"):
-            prefix = "github_pat_"
+        prefix = "github_pat_" if token.startswith("github_pat_") else (token.split("_", 1)[0] + "_" if "_" in token else "(unrecognized)")
         raise RuntimeError(f"copilot CLI failed (exit {result.returncode}, token_prefix={prefix}): {err[:1000]}")
     output = result.stdout.strip()
     if not output:
@@ -222,8 +229,7 @@ def upsert_sticky_comment(
 ) -> int:
     marker = marker_for_lane(lane)
     base = api_url.rstrip("/")
-    comments_url = f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100"
-    comments = _github_request("GET", comments_url, token)
+    comments = _github_request("GET", f"{base}/repos/{repo}/issues/{pr_number}/comments?per_page=100", token)
 
     existing_id: int | None = None
     if isinstance(comments, list):
@@ -242,17 +248,18 @@ def upsert_sticky_comment(
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lane", required=True, help="Unique lane slug (used for sticky comment marker)")
-    parser.add_argument("--title", required=True, help="Human-readable lane heading")
-    parser.add_argument("--prompt-file", required=True, type=Path, help="Path to reviewer prompt markdown")
-    parser.add_argument("--model", required=True, help="Copilot model ID (e.g. gpt-6-luna, claude-haiku-5.5)")
-    parser.add_argument("--pr-number", required=True, type=int, help="Pull request number")
-    parser.add_argument("--base-ref", default="main", help="Base branch name")
-    parser.add_argument("--head-sha", default="", help="Head commit SHA")
-    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""), help="owner/repo")
-    parser.add_argument("--scope-prefix", action="append", default=[], help="Skip lane unless a changed file matches")
-    parser.add_argument("--fail-on-block", action="store_true", help="Exit nonzero when verdict is BLOCK")
-    parser.add_argument("--dry-run", action="store_true", help="Print rendered comment instead of posting to GitHub")
+    parser.add_argument("--lane", required=True)
+    parser.add_argument("--title", required=True)
+    parser.add_argument("--prompt-file", required=True, type=Path)
+    parser.add_argument("--rules-file", type=Path, default=Path(".github/review-rules.yaml"))
+    parser.add_argument("--instructions-dir", type=Path, default=Path(".github/instructions"))
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--pr-number", required=True, type=int)
+    parser.add_argument("--base-ref", default="main")
+    parser.add_argument("--head-sha", default="")
+    parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
+    parser.add_argument("--fail-on-block", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
 
 
@@ -267,18 +274,20 @@ def main(argv: list[str] | None = None) -> int:
         print("GITHUB_TOKEN or GH_TOKEN is required.", file=sys.stderr)
         return 1
 
+    rules = review_rules.load_review_rules(args.rules_file)
     changed_files = get_changed_files(args.base_ref)
     head_sha = args.head_sha or _git_output(["rev-parse", "HEAD"]).strip()
 
-    if not matches_scope(changed_files, args.scope_prefix):
-        prefixes = ", ".join(f"`{p}`" for p in args.scope_prefix)
+    should_run, lane_patterns = review_rules.lane_should_run(rules, args.lane, changed_files)
+    if not should_run:
+        patterns_str = ", ".join(f"`{p}`" for p in lane_patterns)
         comment = format_sticky_comment(
             lane=args.lane,
             title=args.title,
             model=args.model,
             head_sha=head_sha,
             verdict="SKIPPED",
-            summary=f"touches no files under {prefixes}, so this review was skipped.",
+            summary=f"touches no files matching {patterns_str} (per `.github/review-rules.yaml`), so this review was skipped.",
         )
         if args.dry_run:
             print(comment)
@@ -301,6 +310,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 1
 
+    matched_rules = review_rules.load_matching_instructions(
+        args.instructions_dir,
+        changed_files,
+        lane=args.lane,
+    )
     pr = fetch_pr_metadata(args.repo, args.pr_number, gh_token)
     instructions = args.prompt_file.read_text(encoding="utf-8")
     diff_excerpt = get_diff_excerpt(args.base_ref)
@@ -312,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
         base_ref=args.base_ref,
         changed_files=changed_files,
         diff_excerpt=diff_excerpt,
+        matched_rules=matched_rules,
     )
 
     raw_output = run_copilot_review(prompt, model=args.model)
@@ -324,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
         verdict=verdict,
         summary=summary,
         details=details,
+        loaded_rules=[rule.path for rule in matched_rules],
     )
 
     if args.dry_run:

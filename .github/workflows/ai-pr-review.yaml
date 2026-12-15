@@ -52,7 +52,7 @@ jobs:
 
       - name: Run pytest
         run: |
-          python -m pip install --quiet pytest
+          python -m pip install --quiet pytest pyyaml
           pytest -v
 
   review:
@@ -76,27 +76,22 @@ jobs:
             title: First Principles Review
             prompt_file: .github/reviewers/first-principles.md
             model: gpt-6-luna
-            scope_prefix: ""
           - lane: design
             title: Design Review
             prompt_file: .github/reviewers/design.md
             model: claude-haiku-5.5
-            scope_prefix: ""
           - lane: ux
             title: UX Review
             prompt_file: .github/reviewers/ux.md
             model: gpt-6-luna
-            scope_prefix: frontend/
           - lane: code-review-luna
             title: Code Review
             prompt_file: .github/reviewers/code-review.md
             model: gpt-6-luna
-            scope_prefix: ""
           - lane: code-review-haiku
             title: Code Review
             prompt_file: .github/reviewers/code-review.md
             model: claude-haiku-5.5
-            scope_prefix: ""
 
     steps:
       - name: Checkout repository
@@ -130,19 +125,21 @@ jobs:
           echo "HEAD_SHA=$HEAD_SHA_VAL" >> "$GITHUB_ENV"
           echo "PR_NUMBER=$PR_NUM_VAL" >> "$GITHUB_ENV"
 
-      - name: Checkout trusted scripts from main
+      - name: Checkout trusted scripts & rules from main
         uses: actions/checkout@v6
         with:
           ref: main
           path: trusted-ci
 
-      - name: Set up Node.js
+      - name: Set up Python & Node.js
         uses: actions/setup-node@v6
         with:
           node-version: "24"
 
-      - name: Install GitHub Copilot CLI
-        run: npm install -g @github/copilot
+      - name: Install GitHub Copilot CLI & PyYAML
+        run: |
+          npm install -g @github/copilot
+          python3 -m pip install --quiet pyyaml
 
       - name: Run ${{ matrix.title }}
         env:
@@ -152,21 +149,17 @@ jobs:
           TITLE: ${{ matrix.title }}
           PROMPT_FILE: trusted-ci/${{ matrix.prompt_file }}
           MODEL: ${{ matrix.model }}
-          SCOPE_PREFIX: ${{ matrix.scope_prefix }}
         run: |
-          scope_args=()
-          if [[ -n "$SCOPE_PREFIX" ]]; then
-            scope_args=(--scope-prefix "$SCOPE_PREFIX")
-          fi
           python3 trusted-ci/.github/scripts/run_review_lane.py \
             --lane "$LANE" \
             --title "$TITLE" \
             --prompt-file "$PROMPT_FILE" \
+            --rules-file trusted-ci/.github/review-rules.yaml \
+            --instructions-dir trusted-ci/.github/instructions \
             --model "$MODEL" \
             --pr-number "$PR_NUMBER" \
             --base-ref "$BASE_REF" \
-            --head-sha "$HEAD_SHA" \
-            "${scope_args[@]}"
+            --head-sha "$HEAD_SHA"
 
   captain:
     needs: [tests, review]
@@ -179,7 +172,7 @@ jobs:
           github.event.pull_request.head.repo.full_name == github.repository
         )
       )
-    name: Captain (Auto-Approve & Merge)
+    name: Captain (Tiered Approve / Auto-Merge)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -217,7 +210,7 @@ jobs:
           echo "HEAD_SHA=$HEAD_SHA_VAL" >> "$GITHUB_ENV"
           echo "PR_NUMBER=$PR_NUM_VAL" >> "$GITHUB_ENV"
 
-      - name: Checkout trusted Captain scripts from main
+      - name: Checkout trusted Captain scripts & rules from main
         uses: actions/checkout@v6
         with:
           ref: main
@@ -228,8 +221,10 @@ jobs:
         with:
           node-version: "24"
 
-      - name: Install GitHub Copilot CLI
-        run: npm install -g @github/copilot
+      - name: Install GitHub Copilot CLI & PyYAML
+        run: |
+          npm install -g @github/copilot
+          python3 -m pip install --quiet pyyaml
 
       - name: Run Captain gatekeeper & decider
         env:
@@ -244,4 +239,5 @@ jobs:
             --tests-result "$TESTS_RESULT" \
             --model gpt-6-luna \
             --prompt-file trusted-ci/.github/reviewers/captain.md \
-            --auto-merge
+            --rules-file trusted-ci/.github/review-rules.yaml \
+            --instructions-dir trusted-ci/.github/instructions

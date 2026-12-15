@@ -1,0 +1,46 @@
+# Declarative monorepo tiering & agent routing rules.
+# Strictest tier wins across all changed files and matching .github/instructions/*.instructions.md.
+
+auto_merge_enabled: true
+max_risk_percent: 15
+default_tier: tier2
+
+tiers:
+  tier3:
+    label: "Tier 3 (High Risk / Security / One-Way Door)"
+    captain_action: escalate
+    paths:
+      - ".github/workflows/**"
+      - ".github/scripts/**"
+      - ".github/reviewers/**"
+      - ".github/review-rules.yaml"
+      - "infra/**"
+      - "**/auth.py"
+      - "**/auth/**"
+
+  tier2:
+    label: "Tier 2 (Standard Runtime Code)"
+    captain_action: approve
+    paths:
+      - "src/**"
+      - "frontend/**"
+
+  tier1:
+    label: "Tier 1 (Low Risk / Easily Reversible)"
+    captain_action: merge
+    paths:
+      - "docs/**"
+      - "tests/**"
+      - "README.md"
+
+lanes:
+  first-principles:
+    paths: ["**"]
+  design:
+    paths: ["src/**", "frontend/**", "infra/**", ".github/**"]
+  ux:
+    paths: ["frontend/**"]
+  code-review-luna:
+    paths: ["src/**", "frontend/**", "tests/**", ".github/**"]
+  code-review-haiku:
+    paths: ["src/**", "frontend/**", "tests/**", ".github/**"]

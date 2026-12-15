@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Captain gatekeeper: evaluates hard gates, runs AI decider, and auto-approves + squash-merges safe PRs."""
+"""Captain gatekeeper: computes PR risk tier, enforces hard gates, runs decider, and approves/auto-merges."""
 
 from __future__ import annotations
 
@@ -15,6 +15,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import review_rules
+
 DEFAULT_API_URL = "https://api.github.com"
 DEFAULT_REQUIRED_LANES = (
     "first-principles",
@@ -22,11 +25,6 @@ DEFAULT_REQUIRED_LANES = (
     "ux",
     "code-review-luna",
     "code-review-haiku",
-)
-DEFAULT_PROTECTED_PREFIXES = (
-    ".github/workflows/",
-    ".github/scripts/",
-    ".github/reviewers/",
 )
 HOLD_LABELS = {"hold", "do-not-merge", "wip", "manual-review"}
 MAX_DIFF_CHARS = 30_000
@@ -55,7 +53,6 @@ class LaneVerdict:
 
 
 def parse_lane_verdicts(comments: list[dict[str, Any]]) -> dict[str, LaneVerdict]:
-    """Extract machine-readable lane verdicts posted by github-actions[bot]."""
     verdicts: dict[str, LaneVerdict] = {}
     for comment in comments:
         if not isinstance(comment, dict):
@@ -87,18 +84,28 @@ def has_human_change_request(reviews: list[dict[str, Any]]) -> list[str]:
     return [user for user, state in decisions.items() if state == "CHANGES_REQUESTED"]
 
 
+def find_active_bot_approvals(reviews: list[dict[str, Any]]) -> list[int]:
+    """Return review IDs of active APPROVED reviews previously submitted by github-actions[bot]."""
+    active: list[int] = []
+    for review in reviews:
+        if not isinstance(review, dict):
+            continue
+        login = str((review.get("user") or {}).get("login") or "")
+        state = str(review.get("state") or "").upper()
+        if login == "github-actions[bot]" and state == "APPROVED" and review.get("id"):
+            active.append(int(review["id"]))
+    return active
+
+
 def evaluate_hard_gates(
     *,
     pr: dict[str, Any],
-    changed_files: list[str],
+    tier_decision: review_rules.TierDecision,
     comments: list[dict[str, Any]],
     reviews: list[dict[str, Any]],
     head_sha: str,
     tests_result: str,
     required_lanes: tuple[str, ...] = DEFAULT_REQUIRED_LANES,
-    protected_prefixes: tuple[str, ...] = DEFAULT_PROTECTED_PREFIXES,
-    max_changed_lines: int = 400,
-    max_files: int = 10,
 ) -> tuple[list[GateResult], dict[str, LaneVerdict]]:
     gates: list[GateResult] = []
 
@@ -150,22 +157,13 @@ def evaluate_hard_gates(
         )
     )
 
-    changed_lines = int(pr.get("additions") or 0) + int(pr.get("deletions") or 0)
-    file_count = len(changed_files)
+    tier_allows_bot = tier_decision.action in {"approve", "merge"}
+    tier_reason_text = "; ".join(tier_decision.reasons) if tier_decision.reasons else tier_decision.label
     gates.append(
         GateResult(
-            name="Diff size ceiling",
-            passed=changed_lines <= max_changed_lines and file_count <= max_files,
-            detail=f"{changed_lines}/{max_changed_lines} lines, {file_count}/{max_files} files",
-        )
-    )
-
-    touched_protected = [path for path in changed_files if path.removeprefix("./").startswith(protected_prefixes)]
-    gates.append(
-        GateResult(
-            name="No protected paths",
-            passed=not touched_protected,
-            detail="clean" if not touched_protected else f"touches {', '.join(touched_protected[:3])}",
+            name="Risk tier eligibility",
+            passed=tier_allows_bot,
+            detail=f"{tier_decision.label} -> action=`{tier_decision.action}` ({tier_reason_text})",
         )
     )
 
@@ -216,21 +214,23 @@ def format_captain_comment(
     *,
     head_sha: str,
     model: str,
+    tier_decision: review_rules.TierDecision,
     gates: list[GateResult],
     decision: str,
     risk_percent: int | None,
-    max_risk_percent: int,
     summary: str,
-    merged: bool,
+    merge_outcome: str,
     details: str | None = None,
 ) -> str:
     short_sha = head_sha[:12]
-    if decision == "APPROVE" and merged:
-        heading = f"## Captain ({model}) - ✅ APPROVED & MERGED"
+    if decision == "APPROVE" and merge_outcome == "merged":
+        heading = f"## Captain ({model}) - ✅ APPROVED & MERGED ({tier_decision.tier.upper()})"
+    elif decision == "APPROVE" and merge_outcome == "auto-merge-armed":
+        heading = f"## Captain ({model}) - ✅ APPROVED & AUTO-MERGE ARMED ({tier_decision.tier.upper()})"
     elif decision == "APPROVE":
-        heading = f"## Captain ({model}) - ✅ APPROVED"
+        heading = f"## Captain ({model}) - ✅ APPROVED FOR HUMAN MERGE ({tier_decision.tier.upper()})"
     else:
-        heading = f"## Captain ({model}) - 🛑 ESCALATED TO HUMAN"
+        heading = f"## Captain ({model}) - 🛑 ESCALATED TO HUMAN ({tier_decision.tier.upper()})"
 
     gate_lines = [f"- {'✅' if g.passed else '❌'} **{g.name}:** {g.detail}" for g in gates]
     lines = [
@@ -238,12 +238,14 @@ def format_captain_comment(
         f"<!-- ai-review-meta: lane=captain sha={head_sha} verdict={'PASS' if decision == 'APPROVE' else 'BLOCK'} -->",
         heading,
         "",
-        f"_Evaluated `{short_sha}` - updated in place on each push._",
+        f"_Evaluated `{short_sha}` - {tier_decision.label} (configured action: `{tier_decision.action}`)._",
         "",
         f"**{summary}**",
     ]
     if risk_percent is not None:
-        lines.append(f"\n**Estimated defect risk:** {risk_percent}% (auto-merge limit: {max_risk_percent}%)")
+        lines.append(
+            f"\n**Estimated defect risk:** {risk_percent}% (limit: {tier_decision.max_risk_percent}%)"
+        )
     lines.extend(["", "### Hard Gates", *gate_lines])
     if details:
         lines.extend(
@@ -320,24 +322,71 @@ def submit_approval(
     )
 
 
-def squash_merge_pr(
+def dismiss_stale_bot_approvals(
     repo: str,
     pr_number: int,
-    head_sha: str,
-    pr_title: str,
+    reviews: list[dict[str, Any]],
+    reason: str,
     token: str,
     api_url: str = DEFAULT_API_URL,
-) -> None:
+) -> int:
     base = api_url.rstrip("/")
-    _github_request(
-        "PUT",
-        f"{base}/repos/{repo}/pulls/{pr_number}/merge",
-        token,
-        {
-            "sha": head_sha,
-            "merge_method": "squash",
-            "commit_title": f"{pr_title} (#{pr_number})",
-        },
+    dismissed = 0
+    for review_id in find_active_bot_approvals(reviews):
+        _github_request(
+            "PUT",
+            f"{base}/repos/{repo}/pulls/{pr_number}/reviews/{review_id}/dismissals",
+            token,
+            {"message": reason},
+        )
+        dismissed += 1
+    return dismissed
+
+
+def merge_or_arm_auto_merge(repo: str, pr_number: int, head_sha: str, token: str) -> str:
+    """Arm GitHub native Auto-Merge (safe with required status checks), falling back to direct squash merge if already clean."""
+    env = os.environ.copy()
+    env["GH_TOKEN"] = token
+    auto_cmd = [
+        "gh",
+        "pr",
+        "merge",
+        str(pr_number),
+        "--repo",
+        repo,
+        "--squash",
+        "--auto",
+        "--match-head-commit",
+        head_sha,
+    ]
+    auto_res = subprocess.run(auto_cmd, check=False, capture_output=True, text=True, env=env)
+    if auto_res.returncode == 0:
+        return "auto-merge-armed"
+
+    combined = f"{auto_res.stdout}\n{auto_res.stderr}".lower()
+    if "clean status" in combined or "not in a state" in combined or "auto-merge is not allowed" in combined:
+        direct_cmd = [
+            "gh",
+            "pr",
+            "merge",
+            str(pr_number),
+            "--repo",
+            repo,
+            "--squash",
+            "--match-head-commit",
+            head_sha,
+        ]
+        direct_res = subprocess.run(direct_cmd, check=False, capture_output=True, text=True, env=env)
+        if direct_res.returncode == 0:
+            return "merged"
+        raise RuntimeError(
+            f"Direct squash merge failed (exit {direct_res.returncode}): "
+            f"{(direct_res.stderr or direct_res.stdout).strip()[:500]}"
+        )
+
+    raise RuntimeError(
+        f"Arming auto-merge failed (exit {auto_res.returncode}): "
+        f"{(auto_res.stderr or auto_res.stdout).strip()[:500]}"
     )
 
 
@@ -382,10 +431,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--tests-result", default="success")
     parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--prompt-file", type=Path, default=Path(".github/reviewers/captain.md"))
-    parser.add_argument("--max-changed-lines", type=int, default=400)
-    parser.add_argument("--max-files", type=int, default=10)
-    parser.add_argument("--max-risk-percent", type=int, default=15)
-    parser.add_argument("--auto-merge", action="store_true", help="Approve and squash-merge when all gates pass")
+    parser.add_argument("--rules-file", type=Path, default=Path(".github/review-rules.yaml"))
+    parser.add_argument("--instructions-dir", type=Path, default=Path(".github/instructions"))
     parser.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", ""))
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args(argv)
@@ -405,6 +452,8 @@ def main(argv: list[str] | None = None) -> int:
     pr = _github_request("GET", f"{base}/repos/{args.repo}/pulls/{args.pr_number}", gh_token)
     comments = _github_request("GET", f"{base}/repos/{args.repo}/issues/{args.pr_number}/comments?per_page=100", gh_token)
     reviews = _github_request("GET", f"{base}/repos/{args.repo}/pulls/{args.pr_number}/reviews?per_page=100", gh_token)
+    comments_list = comments if isinstance(comments, list) else []
+    reviews_list = reviews if isinstance(reviews, list) else []
 
     head_sha = args.head_sha or str((pr.get("head") or {}).get("sha") or "")
     changed_files = [
@@ -413,35 +462,45 @@ def main(argv: list[str] | None = None) -> int:
         if line.strip()
     ]
 
+    rules = review_rules.load_review_rules(args.rules_file)
+    matched_instructions = review_rules.load_matching_instructions(args.instructions_dir, changed_files)
+    tier_decision = review_rules.classify_pr_tier(rules, changed_files, matched_instructions)
+
     gates, verdicts = evaluate_hard_gates(
         pr=pr,
-        changed_files=changed_files,
-        comments=comments if isinstance(comments, list) else [],
-        reviews=reviews if isinstance(reviews, list) else [],
+        tier_decision=tier_decision,
+        comments=comments_list,
+        reviews=reviews_list,
         head_sha=head_sha,
         tests_result=args.tests_result,
-        max_changed_lines=args.max_changed_lines,
-        max_files=args.max_files,
     )
 
     failed_gates = [g for g in gates if not g.passed]
     if failed_gates:
         names = ", ".join(g.name for g in failed_gates)
+        if not args.dry_run:
+            dismiss_stale_bot_approvals(
+                args.repo,
+                args.pr_number,
+                reviews_list,
+                f"Dismissed previous bot approval for commit {head_sha[:12]}: failed gates ({names}).",
+                gh_token,
+            )
         comment = format_captain_comment(
             head_sha=head_sha,
             model=args.model,
+            tier_decision=tier_decision,
             gates=gates,
             decision="ESCALATE",
             risk_percent=None,
-            max_risk_percent=args.max_risk_percent,
-            summary=f"Hard gates did not pass ({names}). Escalated to human review; no approval or merge performed.",
-            merged=False,
+            summary=f"Escalated to human review ({names}). No approval or merge performed.",
+            merge_outcome="none",
         )
         if args.dry_run:
             print(comment)
         else:
             upsert_captain_comment(args.repo, args.pr_number, comment, gh_token)
-        print(f"Captain escalated PR #{args.pr_number}: failed gates = {names}")
+        print(f"Captain escalated PR #{args.pr_number} ({tier_decision.tier}): failed gates = {names}")
         return 0
 
     diff = _git_output(["diff", f"origin/{args.base_ref}...HEAD"])
@@ -451,40 +510,54 @@ def main(argv: list[str] | None = None) -> int:
     lane_digest = "\n\n".join(f"### Lane: {v.lane} ({v.verdict})\n{v.body}" for v in verdicts.values())
     prompt = (
         f"{args.prompt_file.read_text(encoding='utf-8').strip()}\n\n"
-        f"## PR #{args.pr_number}: {pr.get('title')}\n\n"
+        f"## PR #{args.pr_number}: {pr.get('title')}\n"
+        f"- Classified tier: {tier_decision.label} (action=`{tier_decision.action}`)\n\n"
         f"### Description\n{pr.get('body') or '(empty)'}\n\n"
         f"### Specialist Lane Reports\n{lane_digest}\n\n"
         f"### Git Diff\n```diff\n{diff}\n```\n"
     )
     raw = run_captain_decider(prompt, model=args.model)
     decision, risk_percent, summary, details = parse_captain_output(raw)
-    approved = decision == "APPROVE" and risk_percent <= args.max_risk_percent
+    approved = decision == "APPROVE" and risk_percent <= tier_decision.max_risk_percent
     effective_decision = "APPROVE" if approved else "ESCALATE"
-    if decision == "APPROVE" and not approved:
-        summary = f"Risk estimate ({risk_percent}%) exceeds auto-merge limit ({args.max_risk_percent}%). Escalated to human."
 
-    merged = False
-    if approved and not args.dry_run:
+    if decision == "APPROVE" and not approved:
+        summary = (
+            f"Risk estimate ({risk_percent}%) exceeds limit ({tier_decision.max_risk_percent}%). "
+            f"Escalated to human review."
+        )
+
+    merge_outcome = "none"
+    if not approved and not args.dry_run:
+        dismiss_stale_bot_approvals(
+            args.repo,
+            args.pr_number,
+            reviews_list,
+            f"Dismissed previous bot approval for commit {head_sha[:12]}: Captain escalated (risk={risk_percent}%).",
+            gh_token,
+        )
+    elif approved and not args.dry_run:
         approval_body = (
-            f"<!-- code-change-approver sha={head_sha} risk={risk_percent} -->\n"
-            f"Approved automatically by the PoC Captain ({args.model}), not by a person. "
-            f"All 8 deterministic gates passed and estimated defect risk is {risk_percent}% "
-            f"(limit: {args.max_risk_percent}%).\n\n{summary}"
+            f"<!-- code-change-approver sha={head_sha} tier={tier_decision.tier} risk={risk_percent} -->\n"
+            f"Approved automatically by the PoC Captain ({args.model}) under **{tier_decision.label}**, "
+            f"not by a person. Estimated defect risk: {risk_percent}% (limit: {tier_decision.max_risk_percent}%).\n\n"
+            f"{summary}"
         )
         submit_approval(args.repo, args.pr_number, head_sha, approval_body, gh_token)
-        if args.auto_merge:
-            squash_merge_pr(args.repo, args.pr_number, head_sha, str(pr.get("title") or ""), gh_token)
-            merged = True
+        if tier_decision.action == "merge":
+            merge_outcome = merge_or_arm_auto_merge(args.repo, args.pr_number, head_sha, gh_token)
+        else:
+            merge_outcome = "approved-only"
 
     comment = format_captain_comment(
         head_sha=head_sha,
         model=args.model,
+        tier_decision=tier_decision,
         gates=gates,
         decision=effective_decision,
         risk_percent=risk_percent,
-        max_risk_percent=args.max_risk_percent,
         summary=summary,
-        merged=merged,
+        merge_outcome=merge_outcome,
         details=details,
     )
     if args.dry_run:
@@ -492,7 +565,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         upsert_captain_comment(args.repo, args.pr_number, comment, gh_token)
 
-    print(f"Captain finished PR #{args.pr_number}: decision={effective_decision}, risk={risk_percent}%, merged={merged}")
+    print(
+        f"Captain finished PR #{args.pr_number}: tier={tier_decision.tier}, "
+        f"decision={effective_decision}, risk={risk_percent}%, outcome={merge_outcome}"
+    )
     return 0
 
 
