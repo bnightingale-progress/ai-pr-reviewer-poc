@@ -40,3 +40,6 @@ class TaskStore:
 
     def list_open(self) -> list[Task]:
         return [task for task in self._tasks.values() if not task.done]
+
+    def count_open(self) -> int:
+        return sum(1 for task in self._tasks.values() if not task.done)
